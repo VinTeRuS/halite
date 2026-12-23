@@ -296,7 +296,8 @@ public class RenderSectionManager {
 
     public void markSkyLightSectionsDirty() {
         this.storage.forEach(section -> {
-            if (section.usesSkyLight()) {
+            // a section still being built has not reported its sky light use yet, and may have read the old brightness
+            if (section.usesSkyLight() || section.isBuilding()) {
                 section.markDirty();
             }
         });
