@@ -8,6 +8,7 @@
     "core.TessellatorMixin",
     "core.TessellatorInvoker",
     "core.WorldRendererMixin",
+    "core.BlockEntityRenderDispatcherMixin",
     "features.GameRendererMixin",
     "features.WorldLightingMixin",
     "features.TextureManagerMixin",
