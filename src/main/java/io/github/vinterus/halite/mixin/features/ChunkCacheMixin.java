@@ -10,6 +10,7 @@ import net.minecraft.world.chunk.ChunkCache;
 import net.minecraft.world.chunk.ChunkSource;
 import net.minecraft.world.chunk.storage.ChunkStorage;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -17,6 +18,8 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import java.io.File;
+import java.util.Arrays;
+import java.util.Map;
 
 /** Chunk lookups for the single player world: prepared terrain, and a cache in front of the chunk map. */
 @Mixin(ChunkCache.class)
@@ -24,6 +27,8 @@ public class ChunkCacheMixin implements TerrainPregen.ChunkCacheAccess {
     @Shadow private ChunkSource generator;
     @Shadow private ChunkStorage storage;
     @Shadow private World world;
+    @Shadow private Chunk empty;
+    @Shadow private Map chunkByPos;
 
     @WrapOperation(method = "loadChunk", at = @At(value = "INVOKE",
             target = "Lnet/minecraft/world/chunk/ChunkSource;getChunk(II)Lnet/minecraft/world/chunk/Chunk;"))
@@ -40,7 +45,14 @@ public class ChunkCacheMixin implements TerrainPregen.ChunkCacheAccess {
 
     // A small cache in front of chunkByPos, a HashMap with boxed keys that every block, light and height lookup in
     // the world goes through, mostly for the same few chunks in a row (light updates hit one chunk thousands of
-    // times). Keyed by the same hash as the map; cleared whenever the map changes. Game thread only, like the map.
+    // times). Keyed by the same hash as the map; cleared whenever the map changes.
+    //
+    // Both belong to the game thread, but Shineko's light thread and EntityCulling's thread look chunks up too. Key and
+    // chunk are written separately, so with two threads in one slot the game got a chunk from 64 blocks away and the
+    // floor under the player was air for a moment. Other threads therefore skip the cache, read the map under a lock,
+    // and never load a chunk: that would change the map under the game.
+    @Unique private final Thread halite$owner = Thread.currentThread();
+    @Unique private final Object halite$mapLock = new Object();
     @Unique private final int[] halite$keys = new int[16];
     @Unique private final Chunk[] halite$chunks = new Chunk[16];
 
@@ -49,36 +61,63 @@ public class ChunkCacheMixin implements TerrainPregen.ChunkCacheAccess {
         return (chunkX & 3) | (chunkZ & 3) << 2;
     }
 
-    @Inject(method = "getChunk", at = @At("HEAD"), cancellable = true)
-    private void halite$cachedChunk(int chunkX, int chunkZ, CallbackInfoReturnable<Chunk> cir) {
+    /**
+     * @author Halite
+     * @reason the cache check has to be part of the method itself: with the other threads' path added to injected
+     * handlers, the callback objects were no longer optimised away and the game thread allocated far more
+     */
+    @Overwrite
+    public Chunk getChunk(int chunkX, int chunkZ) {
+        if (Thread.currentThread() != this.halite$owner) {
+            synchronized (this.halite$mapLock) {
+                Chunk loaded = (Chunk) this.chunkByPos.get(ChunkPos.hashCode(chunkX, chunkZ));
+                return loaded == null ? this.empty : loaded;
+            }
+        }
         int slot = halite$slot(chunkX, chunkZ);
         Chunk chunk = this.halite$chunks[slot];
         if (chunk != null && this.halite$keys[slot] == ChunkPos.hashCode(chunkX, chunkZ)) {
-            cir.setReturnValue(chunk);
+            return chunk;
         }
-    }
-
-    @Inject(method = "getChunk", at = @At("RETURN"))
-    private void halite$rememberChunk(int chunkX, int chunkZ, CallbackInfoReturnable<Chunk> cir) {
-        int slot = halite$slot(chunkX, chunkZ);
+        chunk = (Chunk) this.chunkByPos.get(ChunkPos.hashCode(chunkX, chunkZ));
+        if (chunk == null) {
+            chunk = ((ChunkCache) (Object) this).loadChunk(chunkX, chunkZ);
+        }
         this.halite$keys[slot] = ChunkPos.hashCode(chunkX, chunkZ);
-        this.halite$chunks[slot] = cir.getReturnValue();
+        this.halite$chunks[slot] = chunk;
+        return chunk;
     }
 
     @Inject(method = "isChunkLoaded", at = @At("HEAD"), cancellable = true)
     private void halite$cachedLoaded(int chunkX, int chunkZ, CallbackInfoReturnable<Boolean> cir) {
+        if (Thread.currentThread() != this.halite$owner) {
+            synchronized (this.halite$mapLock) {
+                cir.setReturnValue(this.chunkByPos.containsKey(ChunkPos.hashCode(chunkX, chunkZ)));
+            }
+            return;
+        }
         int slot = halite$slot(chunkX, chunkZ);
         if (this.halite$chunks[slot] != null && this.halite$keys[slot] == ChunkPos.hashCode(chunkX, chunkZ)) {
             cir.setReturnValue(true);
         }
     }
 
-    @Inject(method = {"loadChunk", "tick"}, at = {
-            @At(value = "INVOKE", target = "Ljava/util/Map;put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"),
-            @At(value = "INVOKE", target = "Ljava/util/Map;remove(Ljava/lang/Object;)Ljava/lang/Object;")
-    }, require = 2)
-    private void halite$forgetChunks(CallbackInfoReturnable<?> cir) {
-        java.util.Arrays.fill(this.halite$chunks, null);
+    @WrapOperation(method = "loadChunk", at = @At(value = "INVOKE",
+            target = "Ljava/util/Map;put(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"))
+    private Object halite$addChunk(Map<?, ?> map, Object key, Object chunk, Operation<Object> original) {
+        Arrays.fill(this.halite$chunks, null);
+        synchronized (this.halite$mapLock) {
+            return original.call(map, key, chunk);
+        }
+    }
+
+    @WrapOperation(method = "tick", at = @At(value = "INVOKE",
+            target = "Ljava/util/Map;remove(Ljava/lang/Object;)Ljava/lang/Object;"))
+    private Object halite$dropChunk(Map<?, ?> map, Object key, Operation<Object> original) {
+        Arrays.fill(this.halite$chunks, null);
+        synchronized (this.halite$mapLock) {
+            return original.call(map, key);
+        }
     }
 
     @Override
