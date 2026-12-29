@@ -29,7 +29,9 @@ public class WorldLightingMixin {
     @Inject(method = "doLightingUpdates", at = @At("HEAD"), cancellable = true)
     private void halite$timedLightUpdates(CallbackInfoReturnable<Boolean> cir) {
         int budgetMs = HaliteClientMod.options().lightUpdateBudgetMs;
-        if (budgetMs <= 0) {
+        // Nothing queued here: leave the call to whoever else hooks it. Threaded lighting mods such as Shineko
+        // keep their own queue and tell the renderer about finished updates from this method.
+        if (budgetMs <= 0 || this.lightingQueue.isEmpty()) {
             return;
         }
         if (this.lightingUpdateCount >= 50) {

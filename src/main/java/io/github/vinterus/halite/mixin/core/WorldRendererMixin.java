@@ -131,6 +131,22 @@ public abstract class WorldRendererMixin implements HaliteWorldRendererHolder {
         ci.cancel();
     }
 
+    /**
+     * The vanilla dirty marking behind blockUpdate and setBlocksDirty. Both are replaced above, so only other mods
+     * reach this, for example Shineko after lighting a section. Vanilla's own code would divide by the size of a
+     * chunk grid that is never set up under Halite.
+     */
+    @Inject(method = "markDirty(IIIIII)V", at = @At("HEAD"), cancellable = true)
+    private void halite$markDirty(int minX, int minY, int minZ, int maxX, int maxY, int maxZ, CallbackInfo ci) {
+        // whole sections plus their face neighbours: a change in light at a border shows on the next section too
+        int x0 = minX & ~15, y0 = minY & ~15, z0 = minZ & ~15;
+        int x1 = maxX | 15, y1 = maxY | 15, z1 = maxZ | 15;
+        this.halite$renderer.markDirty(x0 - 1, y0, z0, x1 + 1, y1, z1);
+        this.halite$renderer.markDirty(x0, y0 - 1, z0, x1, y1 + 1, z1);
+        this.halite$renderer.markDirty(x0, y0, z0 - 1, x1, y1, z1 + 1);
+        ci.cancel();
+    }
+
     @Inject(method = "notifyAmbientDarknessChanged", at = @At("HEAD"), cancellable = true)
     private void halite$ambientDarknessChanged(CallbackInfo ci) {
         this.halite$renderer.onAmbientDarknessChanged();
